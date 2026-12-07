@@ -8,6 +8,16 @@ import type { FindingRecord, WorkflowStatus } from '../shared/types.js';
 
 const WORKFLOW_STATUSES: WorkflowStatus[] = ['Open', 'In Progress', 'Accepted Risk', 'Resolved'];
 
+function isSafeHttpUrl(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export function FindingDetailView({
   finding,
   aiConfigured,
@@ -114,7 +124,7 @@ export function FindingDetailView({
                       ? 'Verified CIS mapping'
                       : 'Needs review'}
                   </span>
-                  {finding.cisSourceUrl && (
+                  {isSafeHttpUrl(finding.cisSourceUrl) && (
                     <a
                       href={finding.cisSourceUrl}
                       target="_blank"
@@ -133,7 +143,7 @@ export function FindingDetailView({
           </div>
           <div>
             <div className="text-slate-500">Checkov Guidance</div>
-            {finding.remediationGuidance ? (
+            {isSafeHttpUrl(finding.remediationGuidance) ? (
               <a
                 href={finding.remediationGuidance}
                 target="_blank"

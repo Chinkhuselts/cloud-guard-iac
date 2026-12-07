@@ -1,7 +1,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { z } from 'zod';
-import type { AiAnalysisResult, CisBenchmarkVersion, SeverityLevel } from '../shared/types.js';
-import { redactSecrets } from './redactor.js';
+import type { AiAnalysisResult, CisBenchmarkVersion, SeverityLevel } from '../shared/types.ts';
+import { redactSecrets } from './redactor.ts';
 
 export const GEMINI_ANALYST_MODEL = 'gemini-4-hydrogen';
 

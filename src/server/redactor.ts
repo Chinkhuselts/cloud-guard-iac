@@ -1,4 +1,4 @@
-import type { RedactionPreview } from '../shared/types.js';
+import type { RedactionPreview } from '../shared/types.ts';
 
 interface RedactionRule {
   label: string;
@@ -41,8 +41,8 @@ const REDACTION_RULES: RedactionRule[] = [
     label: 'Sensitive Assignment (Password / Secret / Token / Key)',
     regex:
       /\b(password|passwd|master_password|db_password|secret_key|aws_secret_access_key|access_token|auth_token|api_key|private_key|client_secret)\b(\s*[:=]\s*)"([^"\n]{3,})"/gi,
-    replacement: (_full: string, key: string, sep: string) =>
-      `${key}${sep}"[REDACTED_CREDENTIAL]"`,
+    replacement: (full: string, key: string, sep: string, value: string) =>
+      /^\[REDACTED_[A-Z0-9_]+\]$/.test(value) ? full : `${key}${sep}"[REDACTED_CREDENTIAL]"`,
   },
 ];
 
@@ -61,12 +61,16 @@ export function redactSecrets(input: string): RedactionPreview {
 
   for (const rule of REDACTION_RULES) {
     output = output.replace(rule.regex, (...args: unknown[]) => {
-      redactionCount += 1;
-      redactedTypesSet.add(rule.label);
-      if (typeof rule.replacement === 'function') {
-        return rule.replacement(...(args.slice(0, 4) as string[]));
+      const fullMatch = String(args[0] ?? '');
+      const result =
+        typeof rule.replacement === 'function'
+          ? rule.replacement(...(args.slice(0, 4) as string[]))
+          : rule.replacement;
+      if (result !== fullMatch) {
+        redactionCount += 1;
+        redactedTypesSet.add(rule.label);
       }
-      return rule.replacement;
+      return result;
     });
   }
 

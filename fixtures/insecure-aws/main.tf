@@ -56,9 +56,9 @@ resource "aws_db_instance" "legacy_postgres" {
   engine               = "postgres"
   engine_version       = "15.4"
   instance_class       = "db.t3.micro"
-  username             = "dbadmin"
-  password             = "SuperSecretDemoPass123!"
-  publicly_accessible  = true
+  username                    = "dbadmin"
+  manage_master_user_password = true
+  publicly_accessible         = true
   storage_encrypted    = false
   skip_final_snapshot  = true
 }

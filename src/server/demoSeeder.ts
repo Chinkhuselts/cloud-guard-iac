@@ -1,16 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveCisMapping } from '../shared/cisCatalogue.js';
+import { resolveCisMapping } from '../shared/cisCatalogue.ts';
 import type {
   CisBenchmarkVersion,
   FindingRecord,
   PassedCheckRecord,
   ScanIssueRecord,
   ScanRecord,
-} from '../shared/types.js';
-import type { ScanRepository } from './db.js';
-import { resolveDeterministicSeverity } from './scannerClient.js';
+} from '../shared/types.ts';
+import type { ScanRepository } from './db.ts';
+import { resolveDeterministicSeverity } from './scannerClient.ts';
 
 export function buildDemoScanData(cisVersion: CisBenchmarkVersion = 'v1.5.0'): {
   scan: ScanRecord;

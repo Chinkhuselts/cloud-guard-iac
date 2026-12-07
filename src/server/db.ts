@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   CisBenchmarkVersion,
@@ -12,15 +13,23 @@ import type {
   ScanRecord,
   SeverityLevel,
   WorkflowStatus,
-} from '../shared/types.js';
+} from '../shared/types.ts';
 
 export function createDatabase(dbPath?: string): Database.Database {
-  const resolvedPath = dbPath ?? process.env.SQLITE_DB_PATH ?? './data/cloudguard.db';
-  if (resolvedPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(path.resolve(resolvedPath)), { recursive: true });
+  let resolvedPath = dbPath ?? process.env.SQLITE_DB_PATH ?? './data/cloudguard.db';
+  let db: Database.Database;
+  if (resolvedPath === ':memory:') {
+    db = new Database(':memory:');
+  } else {
+    try {
+      fs.mkdirSync(path.dirname(path.resolve(resolvedPath)), { recursive: true });
+      db = new Database(resolvedPath);
+    } catch {
+      resolvedPath = path.join(os.tmpdir(), 'cloudguard.db');
+      fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+      db = new Database(resolvedPath);
+    }
   }
-
-  const db = new Database(resolvedPath);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
 

@@ -1,4 +1,4 @@
-import type { CisBenchmarkVersion, CisMappingEntry, CisResolution } from './types.js';
+import type { CisBenchmarkVersion, CisMappingEntry, CisResolution } from './types.ts';
 
 /**
  * Version-controlled CIS AWS Foundations Benchmark mapping catalogue.

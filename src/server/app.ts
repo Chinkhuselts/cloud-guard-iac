@@ -8,7 +8,7 @@ import {
   CIS_BENCHMARK_VERSIONS,
   CIS_MAPPING_CATALOGUE,
   resolveCisMapping,
-} from '../shared/cisCatalogue.js';
+} from '../shared/cisCatalogue.ts';
 import type {
   CisBenchmarkVersion,
   FindingRecord,
@@ -16,23 +16,23 @@ import type {
   ScanIssueRecord,
   ScanRecord,
   WorkflowStatus,
-} from '../shared/types.js';
-import { createDatabase, type ScanRepository, ScanRepository as RepoClass } from './db.js';
-import { loadDemoScanIntoRepo } from './demoSeeder.js';
-import { AiServiceError, analyzeFindingWithGemini, GEMINI_ANALYST_MODEL } from './geminiAnalyst.js';
-import { redactSecrets } from './redactor.js';
+} from '../shared/types.ts';
+import { createDatabase, type ScanRepository, ScanRepository as RepoClass } from './db.ts';
+import { loadDemoScanIntoRepo } from './demoSeeder.ts';
+import { AiServiceError, analyzeFindingWithGemini, GEMINI_ANALYST_MODEL } from './geminiAnalyst.ts';
+import { redactSecrets } from './redactor.ts';
 import {
   checkScannerHealth,
   invokeRemoteCheckovScanner,
   resolveDeterministicSeverity,
   ScannerUnavailableError,
-} from './scannerClient.js';
+} from './scannerClient.ts';
 import {
   extractAndValidateUploads,
   MAX_TOTAL_UNCOMPRESSED_BYTES,
   MAX_UPLOAD_FILES,
   UploadValidationError,
-} from './uploadGuard.js';
+} from './uploadGuard.ts';
 
 const CisVersionSchema = z.enum(['v1.5.0', 'v3.0.0']);
 const WorkflowStatusSchema = z.enum(['Open', 'In Progress', 'Accepted Risk', 'Resolved']);

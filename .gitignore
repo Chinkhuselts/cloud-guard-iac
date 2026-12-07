@@ -5,9 +5,17 @@ data/
 *.db-wal
 *.db-shm
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.aistudio/
 .DS_Store
 __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
 scanner-service/.venv/
+

@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { ScannerResponse, SeverityLevel } from '../shared/types.js';
-import type { ValidatedTerraformFile } from './uploadGuard.js';
+import type { ScannerResponse, SeverityLevel } from '../shared/types.ts';
+import type { ValidatedTerraformFile } from './uploadGuard.ts';
 
 export const ScannerResponseSchema = z.object({
   scanner: z.literal('checkov'),
