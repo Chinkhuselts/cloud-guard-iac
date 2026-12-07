@@ -9,11 +9,20 @@ import type {
   ScanComparisonResponse,
   ScanDetailResponse,
   ScanRecord,
+  SessionStatusResponse,
   WorkflowStatus,
 } from '../shared/types.js';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const headers = new Headers(init?.headers ?? undefined);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'CloudGuard-SPA');
+  }
+  const res = await fetch(url, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  });
   const contentType = res.headers.get('content-type') ?? '';
   const text = await res.text();
   const trimmed = text.trim();
@@ -65,6 +74,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSession(): Promise<SessionStatusResponse> {
+    return requestJson<SessionStatusResponse>('/api/session');
+  },
+
+  initGuestSession(): Promise<SessionStatusResponse> {
+    return requestJson<SessionStatusResponse>('/api/session', { method: 'POST' });
+  },
+
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');
   },

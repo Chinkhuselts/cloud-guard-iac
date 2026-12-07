@@ -206,9 +206,20 @@ export interface HealthResponse {
   };
 }
 
+export interface ScanTrendPoint {
+  date: string;
+  scans: number;
+  successfulScans: number;
+  failedScans: number;
+  findings: number;
+  passedChecks: number;
+}
+
 export interface DashboardMetrics {
   cisBenchmarkVersion: CisBenchmarkVersion;
   totalScans: number;
+  successfulScans: number;
+  failedScans: number;
   realScanCount: number;
   demoScanCount: number;
   totalFilesScanned: number;
@@ -222,6 +233,7 @@ export interface DashboardMetrics {
   severityDistribution: SeveritySummary;
   remediationStatus: Record<WorkflowStatus, number>;
   recentScans: ScanRecord[];
+  scanTrends: ScanTrendPoint[];
 }
 
 export interface ScanComparisonResponse {
@@ -230,4 +242,21 @@ export interface ScanComparisonResponse {
   addedFindings: FindingRecord[];
   resolvedFindings: FindingRecord[];
   persistentFindings: FindingRecord[];
+}
+
+export interface SessionStatusResponse {
+  authenticated: boolean;
+  ownerKind: 'guest';
+  expiresAt: string;
+}
+
+export interface AdminAggregateStats {
+  totalSessions: number;
+  totalScans: number;
+  successfulScans: number;
+  failedScans: number;
+  legacyUnownedScans: number;
+  totalFindings: number;
+  severityDistribution: SeveritySummary;
+  generatedAt: string;
 }

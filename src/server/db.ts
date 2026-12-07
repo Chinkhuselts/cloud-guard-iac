@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AdminAggregateStats,
   CisBenchmarkVersion,
   DashboardMetrics,
   FindingRecord,
@@ -11,9 +12,75 @@ import type {
   ScanDetailResponse,
   ScanIssueRecord,
   ScanRecord,
+  ScanTrendPoint,
   SeverityLevel,
   WorkflowStatus,
 } from '../shared/types.ts';
+
+function hasColumn(db: Database.Database, tableName: string, columnName: string): boolean {
+  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  return columns.some((c) => c.name === columnName);
+}
+
+export function runDatabaseMigrations(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const applied = new Set(
+    (
+      db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>
+    ).map((r) => r.version)
+  );
+
+  if (!applied.has(1)) {
+    const tx = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY,
+          token_hash TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL DEFAULT 'guest',
+          created_at TEXT NOT NULL,
+          last_seen_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+      `);
+
+      // Add ownership columns safely without deleting or reassigning any legacy rows.
+      // Legacy rows keep owner_id = NULL and remain completely inaccessible to ordinary users.
+      if (!hasColumn(db, 'scans', 'owner_id')) {
+        db.exec('ALTER TABLE scans ADD COLUMN owner_id TEXT');
+      }
+      if (!hasColumn(db, 'findings', 'owner_id')) {
+        db.exec('ALTER TABLE findings ADD COLUMN owner_id TEXT');
+      }
+      if (!hasColumn(db, 'passed_checks', 'owner_id')) {
+        db.exec('ALTER TABLE passed_checks ADD COLUMN owner_id TEXT');
+      }
+      if (!hasColumn(db, 'scan_issues', 'owner_id')) {
+        db.exec('ALTER TABLE scan_issues ADD COLUMN owner_id TEXT');
+      }
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_scans_owner_created ON scans(owner_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_findings_owner_created ON findings(owner_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_passed_checks_owner ON passed_checks(owner_id, scan_id);
+        CREATE INDEX IF NOT EXISTS idx_scan_issues_owner ON scan_issues(owner_id, scan_id);
+      `);
+
+      db.prepare(
+        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)'
+      ).run(1, '001_multi_user_isolation_and_sessions', new Date().toISOString());
+    });
+    tx();
+  }
+}
 
 export function createDatabase(dbPath?: string): Database.Database {
   let resolvedPath = dbPath ?? process.env.SQLITE_DB_PATH ?? './data/cloudguard.db';
@@ -36,6 +103,7 @@ export function createDatabase(dbPath?: string): Database.Database {
   db.exec(`
     CREATE TABLE IF NOT EXISTS scans (
       id TEXT PRIMARY KEY,
+      owner_id TEXT,
       project_name TEXT NOT NULL,
       provider TEXT NOT NULL DEFAULT 'aws',
       format TEXT NOT NULL DEFAULT 'terraform',
@@ -59,6 +127,7 @@ export function createDatabase(dbPath?: string): Database.Database {
     CREATE TABLE IF NOT EXISTS findings (
       id TEXT PRIMARY KEY,
       scan_id TEXT NOT NULL,
+      owner_id TEXT,
       check_id TEXT NOT NULL,
       check_name TEXT NOT NULL,
       resource_type TEXT NOT NULL,
@@ -85,6 +154,7 @@ export function createDatabase(dbPath?: string): Database.Database {
     CREATE TABLE IF NOT EXISTS passed_checks (
       id TEXT PRIMARY KEY,
       scan_id TEXT NOT NULL,
+      owner_id TEXT,
       check_id TEXT NOT NULL,
       check_name TEXT NOT NULL,
       resource_type TEXT NOT NULL,
@@ -98,6 +168,7 @@ export function createDatabase(dbPath?: string): Database.Database {
     CREATE TABLE IF NOT EXISTS scan_issues (
       id TEXT PRIMARY KEY,
       scan_id TEXT NOT NULL,
+      owner_id TEXT,
       file_path TEXT NOT NULL,
       issue_type TEXT NOT NULL,
       resource_type TEXT,
@@ -110,7 +181,16 @@ export function createDatabase(dbPath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_findings_workflow ON findings(workflow_status);
   `);
 
+  runDatabaseMigrations(db);
   return db;
+}
+
+function assertValidOwnerId(ownerId: string): string {
+  const trimmed = ownerId.trim();
+  if (!trimmed) {
+    throw new Error('Ownership identifier is required for data access.');
+  }
+  return trimmed;
 }
 
 function mapScanRow(row: Record<string, unknown>): ScanRecord {
@@ -176,45 +256,53 @@ export class ScanRepository {
     this.db = db;
   }
 
+  getDb(): Database.Database {
+    return this.db;
+  }
+
   saveScanResult(params: {
+    ownerId: string;
     scan: ScanRecord;
     findings: FindingRecord[];
     passedChecks: PassedCheckRecord[];
     issues: ScanIssueRecord[];
   }): void {
+    const ownerId = assertValidOwnerId(params.ownerId);
+
     const insertScan = this.db.prepare(`
       INSERT INTO scans (
-        id, project_name, provider, format, cis_benchmark_version, scanner_version,
+        id, owner_id, project_name, provider, format, cis_benchmark_version, scanner_version,
         scan_status, file_count, passed_count, failed_count, parsing_error_count,
         unsupported_count, cis_mapped_count, critical_count, high_count, medium_count,
         low_count, is_demo, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertFinding = this.db.prepare(`
       INSERT INTO findings (
-        id, scan_id, check_id, check_name, resource_type, resource_id, file_path,
+        id, scan_id, owner_id, check_id, check_name, resource_type, resource_id, file_path,
         start_line, end_line, severity, severity_source, scan_status, remediation_guidance,
         cis_control_id, cis_control_title, cis_source_url, cis_verification_status,
         cis_version, workflow_status, remediation_notes, updated_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertPassed = this.db.prepare(`
       INSERT INTO passed_checks (
-        id, scan_id, check_id, check_name, resource_type, resource_id, file_path, start_line, end_line
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, scan_id, owner_id, check_id, check_name, resource_type, resource_id, file_path, start_line, end_line
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertIssue = this.db.prepare(`
-      INSERT INTO scan_issues (id, scan_id, file_path, issue_type, resource_type, message)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO scan_issues (id, scan_id, owner_id, file_path, issue_type, resource_type, message)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
     const tx = this.db.transaction(() => {
       const s = params.scan;
       insertScan.run(
         s.id,
+        ownerId,
         s.projectName,
         s.provider,
         s.format,
@@ -239,6 +327,7 @@ export class ScanRepository {
         insertFinding.run(
           f.id,
           f.scanId,
+          ownerId,
           f.checkId,
           f.checkName,
           f.resourceType,
@@ -269,6 +358,7 @@ export class ScanRepository {
         insertPassed.run(
           p.id,
           p.scanId,
+          ownerId,
           p.checkId,
           p.checkName,
           p.resourceType,
@@ -283,6 +373,7 @@ export class ScanRepository {
         insertIssue.run(
           issue.id,
           issue.scanId,
+          ownerId,
           issue.filePath,
           issue.issueType,
           issue.resourceType,
@@ -301,31 +392,37 @@ export class ScanRepository {
     };
   }
 
-  listScans(limit = 50, offset = 0): ScanRecord[] {
+  listScans(ownerId: string, limit = 50, offset = 0): ScanRecord[] {
+    const validOwner = assertValidOwnerId(ownerId);
     const rows = this.db
-      .prepare('SELECT * FROM scans ORDER BY created_at DESC LIMIT ? OFFSET ?')
-      .all(limit, offset) as Array<Record<string, unknown>>;
+      .prepare(
+        'SELECT * FROM scans WHERE owner_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?'
+      )
+      .all(validOwner, limit, offset) as Array<Record<string, unknown>>;
     return rows.map(mapScanRow);
   }
 
-  getScanDetail(scanId: string): ScanDetailResponse | null {
-    const scanRow = this.db.prepare('SELECT * FROM scans WHERE id = ?').get(scanId) as
-      | Record<string, unknown>
-      | undefined;
+  getScanDetail(ownerId: string, scanId: string): ScanDetailResponse | null {
+    const validOwner = assertValidOwnerId(ownerId);
+    const scanRow = this.db
+      .prepare('SELECT * FROM scans WHERE id = ? AND owner_id = ?')
+      .get(scanId, validOwner) as Record<string, unknown> | undefined;
     if (!scanRow) return null;
 
     const scan = mapScanRow(scanRow);
     const findingRows = this.db
-      .prepare('SELECT * FROM findings WHERE scan_id = ? ORDER BY created_at DESC')
-      .all(scanId) as Array<Record<string, unknown>>;
+      .prepare(
+        'SELECT * FROM findings WHERE scan_id = ? AND owner_id = ? ORDER BY created_at DESC'
+      )
+      .all(scanId, validOwner) as Array<Record<string, unknown>>;
 
     const passedRows = this.db
-      .prepare('SELECT * FROM passed_checks WHERE scan_id = ?')
-      .all(scanId) as Array<Record<string, unknown>>;
+      .prepare('SELECT * FROM passed_checks WHERE scan_id = ? AND owner_id = ?')
+      .all(scanId, validOwner) as Array<Record<string, unknown>>;
 
     const issueRows = this.db
-      .prepare('SELECT * FROM scan_issues WHERE scan_id = ?')
-      .all(scanId) as Array<Record<string, unknown>>;
+      .prepare('SELECT * FROM scan_issues WHERE scan_id = ? AND owner_id = ?')
+      .all(scanId, validOwner) as Array<Record<string, unknown>>;
 
     return {
       scan,
@@ -354,14 +451,18 @@ export class ScanRepository {
     };
   }
 
-  listFindings(filters?: {
-    scanId?: string;
-    severity?: string;
-    status?: string;
-    search?: string;
-  }): FindingRecord[] {
-    const clauses: string[] = [];
-    const args: unknown[] = [];
+  listFindings(
+    ownerId: string,
+    filters?: {
+      scanId?: string;
+      severity?: string;
+      status?: string;
+      search?: string;
+    }
+  ): FindingRecord[] {
+    const validOwner = assertValidOwnerId(ownerId);
+    const clauses: string[] = ['f.owner_id = ?', 's.owner_id = ?'];
+    const args: unknown[] = [validOwner, validOwner];
 
     if (filters?.scanId) {
       clauses.push('f.scan_id = ?');
@@ -381,7 +482,7 @@ export class ScanRepository {
       args.push(pattern, pattern, pattern, pattern);
     }
 
-    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const whereSql = `WHERE ${clauses.join(' AND ')}`;
     const rows = this.db
       .prepare(
         `SELECT f.*, s.project_name
@@ -395,52 +496,69 @@ export class ScanRepository {
     return rows.map((r) => this.attachEphemeralSnippet(mapFindingRow(r)));
   }
 
-  getFindingById(findingId: string): FindingRecord | null {
+  getFindingById(ownerId: string, findingId: string): FindingRecord | null {
+    const validOwner = assertValidOwnerId(ownerId);
     const row = this.db
       .prepare(
         `SELECT f.*, s.project_name
          FROM findings f
          JOIN scans s ON s.id = f.scan_id
-         WHERE f.id = ?`
+         WHERE f.id = ? AND f.owner_id = ? AND s.owner_id = ?`
       )
-      .get(findingId) as Record<string, unknown> | undefined;
+      .get(findingId, validOwner, validOwner) as Record<string, unknown> | undefined;
 
     if (!row) return null;
     return this.attachEphemeralSnippet(mapFindingRow(row));
   }
 
   updateFindingWorkflow(
+    ownerId: string,
     findingId: string,
     workflowStatus: WorkflowStatus,
     remediationNotes: string
   ): FindingRecord | null {
+    const validOwner = assertValidOwnerId(ownerId);
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
         `UPDATE findings
          SET workflow_status = ?, remediation_notes = ?, updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND owner_id = ?`
       )
-      .run(workflowStatus, remediationNotes, now, findingId);
+      .run(workflowStatus, remediationNotes, now, findingId, validOwner);
 
     if (res.changes === 0) return null;
-    return this.getFindingById(findingId);
+    return this.getFindingById(validOwner, findingId);
   }
 
-  deleteScan(scanId: string): boolean {
-    const findings = this.db.prepare('SELECT id FROM findings WHERE scan_id = ?').all(scanId) as Array<{
-      id: string;
-    }>;
+  deleteScan(ownerId: string, scanId: string): boolean {
+    const validOwner = assertValidOwnerId(ownerId);
+    const ownedScan = this.db
+      .prepare('SELECT id FROM scans WHERE id = ? AND owner_id = ?')
+      .get(scanId, validOwner) as { id: string } | undefined;
+    if (!ownedScan) return false;
+
+    const findings = this.db
+      .prepare('SELECT id FROM findings WHERE scan_id = ? AND owner_id = ?')
+      .all(scanId, validOwner) as Array<{ id: string }>;
     for (const f of findings) {
       this.ephemeralSnippets.delete(f.id);
     }
-    const res = this.db.prepare('DELETE FROM scans WHERE id = ?').run(scanId);
+
+    const res = this.db
+      .prepare('DELETE FROM scans WHERE id = ? AND owner_id = ?')
+      .run(scanId, validOwner);
     return res.changes > 0;
   }
 
-  compareScans(baseScanId: string, targetScanId: string): ScanComparisonResponse | null {
-    const baseDetail = this.getScanDetail(baseScanId);
-    const targetDetail = this.getScanDetail(targetScanId);
+  compareScans(
+    ownerId: string,
+    baseScanId: string,
+    targetScanId: string
+  ): ScanComparisonResponse | null {
+    const validOwner = assertValidOwnerId(ownerId);
+    const baseDetail = this.getScanDetail(validOwner, baseScanId);
+    const targetDetail = this.getScanDetail(validOwner, targetScanId);
     if (!baseDetail || !targetDetail) return null;
 
     const fingerprint = (f: FindingRecord) => `${f.checkId}::${f.resourceId}::${f.filePath}`;
@@ -474,9 +592,13 @@ export class ScanRepository {
     };
   }
 
-  getDashboardMetrics(cisVersion: CisBenchmarkVersion = 'v1.5.0'): DashboardMetrics {
-    const scans = this.listScans(100, 0);
-    const findings = this.listFindings();
+  getDashboardMetrics(
+    ownerId: string,
+    cisVersion: CisBenchmarkVersion = 'v1.5.0'
+  ): DashboardMetrics {
+    const validOwner = assertValidOwnerId(ownerId);
+    const scans = this.listScans(validOwner, 1000, 0);
+    const findings = this.listFindings(validOwner);
 
     const remediationStatus: Record<WorkflowStatus, number> = {
       Open: 0,
@@ -507,6 +629,10 @@ export class ScanRepository {
     let unsupportedResources = 0;
     let realScanCount = 0;
     let demoScanCount = 0;
+    let successfulScans = 0;
+    let failedScans = 0;
+
+    const trendMap = new Map<string, ScanTrendPoint>();
 
     for (const s of scans) {
       totalFilesScanned += s.fileCount;
@@ -516,11 +642,37 @@ export class ScanRepository {
       unsupportedResources += s.unsupportedCount;
       if (s.isDemo) demoScanCount += 1;
       else realScanCount += 1;
+
+      const isFailedScan = s.scanStatus === 'failed';
+      if (isFailedScan) failedScans += 1;
+      else successfulScans += 1;
+
+      const dateKey = s.createdAt.slice(0, 10);
+      const bucket = trendMap.get(dateKey) ?? {
+        date: dateKey,
+        scans: 0,
+        successfulScans: 0,
+        failedScans: 0,
+        findings: 0,
+        passedChecks: 0,
+      };
+      bucket.scans += 1;
+      if (isFailedScan) bucket.failedScans += 1;
+      else bucket.successfulScans += 1;
+      bucket.findings += s.failedCount;
+      bucket.passedChecks += s.passedCount;
+      trendMap.set(dateKey, bucket);
     }
+
+    const scanTrends = Array.from(trendMap.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .slice(-14);
 
     return {
       cisBenchmarkVersion: cisVersion,
       totalScans: scans.length,
+      successfulScans,
+      failedScans,
       realScanCount,
       demoScanCount,
       totalFilesScanned,
@@ -534,6 +686,49 @@ export class ScanRepository {
       severityDistribution,
       remediationStatus,
       recentScans: scans.slice(0, 8),
+      scanTrends,
+    };
+  }
+
+  getAdminAggregateStats(): AdminAggregateStats {
+    const scanTotals = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_scans,
+           COALESCE(SUM(CASE WHEN scan_status != 'failed' THEN 1 ELSE 0 END), 0) AS successful_scans,
+           COALESCE(SUM(CASE WHEN scan_status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_scans,
+           COALESCE(SUM(CASE WHEN owner_id IS NULL THEN 1 ELSE 0 END), 0) AS legacy_unowned_scans,
+           COALESCE(SUM(critical_count), 0) AS critical_count,
+           COALESCE(SUM(high_count), 0) AS high_count,
+           COALESCE(SUM(medium_count), 0) AS medium_count,
+           COALESCE(SUM(low_count), 0) AS low_count
+         FROM scans`
+      )
+      .get() as Record<string, number>;
+
+    const findingRow = this.db
+      .prepare('SELECT COUNT(*) AS total_findings FROM findings')
+      .get() as { total_findings: number };
+
+    const nowIso = new Date().toISOString();
+    const sessionRow = this.db
+      .prepare('SELECT COUNT(*) AS total_sessions FROM sessions WHERE expires_at > ?')
+      .get(nowIso) as { total_sessions: number };
+
+    return {
+      totalSessions: Number(sessionRow?.total_sessions ?? 0),
+      totalScans: Number(scanTotals?.total_scans ?? 0),
+      successfulScans: Number(scanTotals?.successful_scans ?? 0),
+      failedScans: Number(scanTotals?.failed_scans ?? 0),
+      legacyUnownedScans: Number(scanTotals?.legacy_unowned_scans ?? 0),
+      totalFindings: Number(findingRow?.total_findings ?? 0),
+      severityDistribution: {
+        critical: Number(scanTotals?.critical_count ?? 0),
+        high: Number(scanTotals?.high_count ?? 0),
+        medium: Number(scanTotals?.medium_count ?? 0),
+        low: Number(scanTotals?.low_count ?? 0),
+      },
+      generatedAt: nowIso,
     };
   }
 }

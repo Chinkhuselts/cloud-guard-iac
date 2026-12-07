@@ -1,4 +1,4 @@
-import type { SeveritySummary, WorkflowStatus } from '../shared/types.js';
+import type { ScanTrendPoint, SeveritySummary, WorkflowStatus } from '../shared/types.js';
 
 export function SeverityDistributionChart({ summary }: { summary: SeveritySummary }) {
   const total = summary.critical + summary.high + summary.medium + summary.low;
@@ -153,6 +153,75 @@ export function RemediationStatusChart({
           })}
         </div>
       </div>
+    </div>
+  );
+}
+
+export function ScanTrendsChart({ trends }: { trends: ScanTrendPoint[] }) {
+  const maxFindings = Math.max(1, ...trends.map((t) => t.findings));
+  const maxScans = Math.max(1, ...trends.map((t) => t.scans));
+
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg p-5">
+      <div className="flex items-baseline justify-between mb-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900">Your Scan Trends Over Time</h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Daily scan volume and security findings for this session
+          </p>
+        </div>
+        <span className="text-xs font-mono tabular-nums text-slate-500">
+          {trends.length} active day{trends.length === 1 ? '' : 's'}
+        </span>
+      </div>
+
+      {trends.length === 0 ? (
+        <p className="text-xs text-slate-500 py-4">No scan activity recorded for this session yet.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {trends.map((point) => {
+            const scanPct = Math.max(6, Math.round((point.scans / maxScans) * 100));
+            const findingPct =
+              point.findings > 0 ? Math.max(6, Math.round((point.findings / maxFindings) * 100)) : 0;
+            return (
+              <div key={point.date} className="grid grid-cols-[88px_1fr_auto] items-center gap-3 text-xs">
+                <span className="font-mono tabular-nums text-slate-600">{point.date}</span>
+                <div className="space-y-1">
+                  <div className="h-1.5 bg-slate-100 rounded overflow-hidden">
+                    <div
+                      className="h-full bg-[#2563EB] rounded"
+                      style={{ width: `${scanPct}%` }}
+                      title={`${point.scans} scan(s)`}
+                    />
+                  </div>
+                  <div className="h-1.5 bg-slate-100 rounded overflow-hidden">
+                    <div
+                      className="h-full bg-[#DC2626] rounded"
+                      style={{ width: `${findingPct}%` }}
+                      title={`${point.findings} finding(s)`}
+                    />
+                  </div>
+                </div>
+                <div className="text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                  <span className="text-[#2563EB]">{point.scans}s</span>
+                  <span className="text-slate-400"> · </span>
+                  <span className="text-[#B91C1C]">{point.findings}f</span>
+                </div>
+              </div>
+            );
+          })}
+          <div className="pt-2 border-t border-slate-100 flex items-center gap-4 text-[11px] text-slate-500">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-sm bg-[#2563EB]" aria-hidden="true" />
+              Scans run
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-sm bg-[#DC2626]" aria-hidden="true" />
+              Findings detected
+            </span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

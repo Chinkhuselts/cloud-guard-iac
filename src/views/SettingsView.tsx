@@ -139,6 +139,7 @@ export function SettingsView({
             <span>Active Application Security Guarantees</span>
           </div>
           <ul className="list-disc list-inside space-y-1 text-slate-600">
+            <li>Each browser receives an independent server-managed guest session (<code className="font-mono">HttpOnly</code> cookie); scan history, findings, reports, and statistics are strictly isolated per session and do not follow across browsers or devices.</li>
             <li>Source code files and ZIP contents are discarded immediately after deterministic scanning (SQLite stores metadata only).</li>
             <li>ZIP uploads undergo strict extension allowlisting, size caps, and path-traversal confinement before extraction.</li>
             <li>Secrets, tokens, passwords, and PEM keys are redacted server-side and require explicit user consent before Gemini AI analysis.</li>

@@ -209,9 +209,10 @@ export function buildDemoScanData(cisVersion: CisBenchmarkVersion = 'v1.5.0'): {
 
 export function loadDemoScanIntoRepo(
   repo: ScanRepository,
+  ownerId: string,
   cisVersion: CisBenchmarkVersion = 'v1.5.0'
 ): ScanRecord {
   const data = buildDemoScanData(cisVersion);
-  repo.saveScanResult(data);
+  repo.saveScanResult({ ownerId, ...data });
   return data.scan;
 }

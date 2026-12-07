@@ -34,6 +34,14 @@ export default function App() {
   const [loadingDashboard, setLoadingDashboard] = useState(true);
   const [loadingDemo, setLoadingDemo] = useState(false);
 
+  const ensureGuestSession = useCallback(async () => {
+    try {
+      await api.getSession();
+    } catch {
+      await api.initGuestSession();
+    }
+  }, []);
+
   const refreshHealth = useCallback(async () => {
     try {
       const h = await api.getHealth();
@@ -46,6 +54,7 @@ export default function App() {
   const refreshWorkspaceData = useCallback(async () => {
     setLoadingDashboard(true);
     try {
+      await ensureGuestSession();
       const [dash, scanList, findingList] = await Promise.all([
         api.getDashboard(cisVersion),
         api.listScans(),
@@ -57,7 +66,7 @@ export default function App() {
     } finally {
       setLoadingDashboard(false);
     }
-  }, [cisVersion]);
+  }, [cisVersion, ensureGuestSession]);
 
   useEffect(() => {
     refreshHealth();

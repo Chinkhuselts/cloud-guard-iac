@@ -1,5 +1,9 @@
-import { AlertTriangle, ArrowRight, Database, ScanSearch, ServerCrash } from 'lucide-react';
-import { RemediationStatusChart, SeverityDistributionChart } from '../components/DashboardCharts.js';
+import { AlertTriangle, ArrowRight, Database, Lock, ScanSearch, ServerCrash } from 'lucide-react';
+import {
+  RemediationStatusChart,
+  ScanTrendsChart,
+  SeverityDistributionChart,
+} from '../components/DashboardCharts.js';
 import type { DashboardMetrics, HealthResponse } from '../shared/types.js';
 
 export function DashboardView({
@@ -105,15 +109,15 @@ export function DashboardView({
         </div>
       ) : metrics ? (
         <>
-          {/* Primary KPI Grid */}
+          {/* Primary KPI Grid (current session only) */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-xs text-slate-500">Total Files Scanned</div>
+              <div className="text-xs text-slate-500">Your Total Scans</div>
               <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
-                {metrics.totalFilesScanned}
+                {metrics.totalScans}
               </div>
-              <div className="text-xs text-slate-500 mt-1">
-                Across {metrics.totalScans} scan{metrics.totalScans === 1 ? '' : 's'}
+              <div className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                {metrics.successfulScans} ok · {metrics.failedScans} failed · {metrics.totalFilesScanned} files
               </div>
             </div>
 
@@ -158,11 +162,12 @@ export function DashboardView({
             </div>
           )}
 
-          {/* Charts */}
+          {/* Charts & Scan Trends */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <SeverityDistributionChart summary={metrics.severityDistribution} />
             <RemediationStatusChart statusCounts={metrics.remediationStatus} />
           </div>
+          <ScanTrendsChart trends={metrics.scanTrends} />
 
           {/* Recent Scans Table */}
           <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -239,6 +244,12 @@ export function DashboardView({
               </table>
             </div>
           </section>
+          <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-3 flex items-center gap-2.5 text-xs text-slate-600">
+            <Lock className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+            <span>
+              Your scans, findings, and statistics are isolated to this browser&apos;s server-managed guest session (<code className="font-mono">HttpOnly</code> cookie, valid 7 days). Guest data does not follow across different browsers or devices.
+            </span>
+          </div>
         </>
       ) : null}
     </div>

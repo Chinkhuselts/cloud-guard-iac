@@ -28,11 +28,24 @@ import {
   ScannerUnavailableError,
 } from './scannerClient.ts';
 import {
+  type AuthenticatedSession,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  DEFAULT_SESSION_TTL_MS,
+  SessionStore,
+  verifyAdminBearerToken,
+  verifyOriginForCookieMutation,
+} from './session.ts';
+import {
   extractAndValidateUploads,
   MAX_TOTAL_UNCOMPRESSED_BYTES,
   MAX_UPLOAD_FILES,
   UploadValidationError,
 } from './uploadGuard.ts';
+
+interface AuthenticatedRequest extends Request {
+  authSession?: AuthenticatedSession;
+}
 
 const CisVersionSchema = z.enum(['v1.5.0', 'v3.0.0']);
 const WorkflowStatusSchema = z.enum(['Open', 'In Progress', 'Accepted Risk', 'Resolved']);
@@ -65,11 +78,18 @@ function escapeCsvField(value: string | number | null | undefined): string {
   return `"${escaped}"`;
 }
 
-export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) {
+export function createApp(options?: {
+  dbPath?: string;
+  repo?: ScanRepository;
+  sessionTtlMs?: number;
+}) {
   const db = options?.repo ? null : createDatabase(options?.dbPath);
   const repo = options?.repo ?? new RepoClass(db!);
+  const sessionTtlMs = options?.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+  const sessionStore = new SessionStore(repo.getDb(), sessionTtlMs);
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
   const upload = multer({
@@ -79,6 +99,22 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
       files: MAX_UPLOAD_FILES,
     },
   });
+
+  const requireSession = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!verifyOriginForCookieMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+      return;
+    }
+    const session = sessionStore.resolveSessionFromRequest(req);
+    if (!session) {
+      res.status(401).json({
+        error: 'Authentication required. Initialize a valid session before accessing scan data.',
+      });
+      return;
+    }
+    req.authSession = session;
+    next();
+  };
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const scanner = await checkScannerHealth();
@@ -99,10 +135,75 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     });
   });
 
-  app.get('/api/dashboard', (req: Request, res: Response) => {
+  app.get('/api/session', (req: Request, res: Response) => {
+    const session = sessionStore.resolveSessionFromRequest(req);
+    if (!session) {
+      res.status(401).json({ authenticated: false, error: 'No active session.' });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      ownerKind: session.ownerKind,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/session', (req: Request, res: Response) => {
+    if (!verifyOriginForCookieMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin session initialization rejected.' });
+      return;
+    }
+
+    const existing = sessionStore.resolveSessionFromRequest(req);
+    if (existing) {
+      res.json({
+        authenticated: true,
+        ownerKind: existing.ownerKind,
+        expiresAt: existing.expiresAt,
+      });
+      return;
+    }
+
+    const { rawToken, session } = sessionStore.createGuestSession();
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(rawToken, req, sessionTtlMs));
+    res.status(201).json({
+      authenticated: true,
+      ownerKind: session.ownerKind,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.delete('/api/session', (req: Request, res: Response) => {
+    if (!verifyOriginForCookieMutation(req)) {
+      res.status(403).json({ error: 'Cross-origin session revocation rejected.' });
+      return;
+    }
+    sessionStore.revokeSessionFromRequest(req);
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader(req));
+    res.json({ cleared: true });
+  });
+
+  app.get('/api/admin/stats', (req: Request, res: Response) => {
+    const auth = verifyAdminBearerToken(req);
+    if (!auth.configured) {
+      res.status(503).json({
+        error: 'Administrator analytics endpoint is disabled because ADMIN_API_TOKEN is not configured.',
+      });
+      return;
+    }
+    if (!auth.authorized) {
+      const hasUserSession = Boolean(sessionStore.resolveSessionFromRequest(req));
+      const status = auth.headerPresent || hasUserSession ? 403 : 401;
+      res.status(status).json({ error: 'Administrator authorization required.' });
+      return;
+    }
+    res.json(repo.getAdminAggregateStats());
+  });
+
+  app.get('/api/dashboard', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const cisParse = CisVersionSchema.safeParse(req.query.cisVersion ?? 'v1.5.0');
     const cisVersion: CisBenchmarkVersion = cisParse.success ? cisParse.data : 'v1.5.0';
-    res.json(repo.getDashboardMetrics(cisVersion));
+    res.json(repo.getDashboardMetrics(req.authSession!.ownerId, cisVersion));
   });
 
   app.get('/api/fixtures/:name', (req: Request, res: Response) => {
@@ -124,171 +225,177 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     });
   });
 
-  app.post('/api/demo/load', (req: Request, res: Response) => {
+  app.post('/api/demo/load', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const cisParse = CisVersionSchema.safeParse(req.body?.cisVersion ?? 'v1.5.0');
     const cisVersion: CisBenchmarkVersion = cisParse.success ? cisParse.data : 'v1.5.0';
-    const scan = loadDemoScanIntoRepo(repo, cisVersion);
+    const scan = loadDemoScanIntoRepo(repo, req.authSession!.ownerId, cisVersion);
     res.status(201).json({ scan });
   });
 
-  app.post('/api/scans', upload.array('files', MAX_UPLOAD_FILES), async (req: Request, res: Response) => {
-    const projectName = sanitizeProjectName(req.body?.projectName);
-    if (!projectName) {
-      res.status(400).json({ error: 'Project name is required before scanning.' });
-      return;
-    }
+  app.post(
+    '/api/scans',
+    requireSession,
+    upload.array('files', MAX_UPLOAD_FILES),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const ownerId = req.authSession!.ownerId;
+      const projectName = sanitizeProjectName(req.body?.projectName);
+      if (!projectName) {
+        res.status(400).json({ error: 'Project name is required before scanning.' });
+        return;
+      }
 
-    const cisParse = CisVersionSchema.safeParse(req.body?.cisVersion ?? 'v1.5.0');
-    if (!cisParse.success) {
-      res.status(400).json({ error: 'Invalid CIS benchmark version. Supported: v1.5.0, v3.0.0.' });
-      return;
-    }
-    const cisVersion = cisParse.data;
+      const cisParse = CisVersionSchema.safeParse(req.body?.cisVersion ?? 'v1.5.0');
+      if (!cisParse.success) {
+        res.status(400).json({ error: 'Invalid CIS benchmark version. Supported: v1.5.0, v3.0.0.' });
+        return;
+      }
+      const cisVersion = cisParse.data;
 
-    try {
-      const uploadedFiles = (req.files as Express.Multer.File[] | undefined)?.map((f) => ({
-        originalname: f.originalname,
-        buffer: f.buffer,
-        size: f.size,
-      }));
+      try {
+        const uploadedFiles = (req.files as Express.Multer.File[] | undefined)?.map((f) => ({
+          originalname: f.originalname,
+          buffer: f.buffer,
+          size: f.size,
+        }));
 
-      const validatedFiles = extractAndValidateUploads({
-        hclCode: typeof req.body?.hclCode === 'string' ? req.body.hclCode : undefined,
-        uploadedFiles,
-      });
+        const validatedFiles = extractAndValidateUploads({
+          hclCode: typeof req.body?.hclCode === 'string' ? req.body.hclCode : undefined,
+          uploadedFiles,
+        });
 
-      const scannerResult = await invokeRemoteCheckovScanner({
-        projectName,
-        files: validatedFiles,
-      });
-
-      const scanId = `scan-${crypto.randomUUID().slice(0, 12)}`;
-      const now = new Date().toISOString();
-
-      const severitySummary = { critical: 0, high: 0, medium: 0, low: 0 };
-      let cisMappedCount = 0;
-
-      const findings: FindingRecord[] = scannerResult.failedChecks.map((check, idx) => {
-        const { severity, source } = resolveDeterministicSeverity(check.severity, check.checkId);
-        if (severity === 'CRITICAL') severitySummary.critical += 1;
-        else if (severity === 'HIGH') severitySummary.high += 1;
-        else if (severity === 'MEDIUM') severitySummary.medium += 1;
-        else if (severity === 'LOW') severitySummary.low += 1;
-
-        const cis = resolveCisMapping(check.checkId, cisVersion);
-        if (cis.controlId) cisMappedCount += 1;
-
-        return {
-          id: `${scanId}-f-${idx + 1}`,
-          scanId,
+        const scannerResult = await invokeRemoteCheckovScanner({
           projectName,
-          checkId: check.checkId,
-          checkName: check.checkName,
-          resourceType: check.resourceType,
-          resourceId: check.resourceId,
-          filePath: check.filePath,
-          startLine: check.startLine,
-          endLine: check.endLine,
-          severity,
-          severitySource: source,
-          scanStatus: 'FAILED',
-          remediationGuidance: check.guideline,
-          evidenceSnippet: check.evidenceSnippet,
-          cisControlId: cis.controlId,
-          cisControlTitle: cis.controlTitle,
-          cisSourceUrl: cis.sourceUrl,
-          cisVerificationStatus: cis.verificationStatus,
-          cisVersion,
-          workflowStatus: 'Open',
-          remediationNotes: '',
-          updatedAt: now,
+          files: validatedFiles,
+        });
+
+        const scanId = `scan-${crypto.randomUUID().slice(0, 12)}`;
+        const now = new Date().toISOString();
+
+        const severitySummary = { critical: 0, high: 0, medium: 0, low: 0 };
+        let cisMappedCount = 0;
+
+        const findings: FindingRecord[] = scannerResult.failedChecks.map((check, idx) => {
+          const { severity, source } = resolveDeterministicSeverity(check.severity, check.checkId);
+          if (severity === 'CRITICAL') severitySummary.critical += 1;
+          else if (severity === 'HIGH') severitySummary.high += 1;
+          else if (severity === 'MEDIUM') severitySummary.medium += 1;
+          else if (severity === 'LOW') severitySummary.low += 1;
+
+          const cis = resolveCisMapping(check.checkId, cisVersion);
+          if (cis.controlId) cisMappedCount += 1;
+
+          return {
+            id: `${scanId}-f-${idx + 1}`,
+            scanId,
+            projectName,
+            checkId: check.checkId,
+            checkName: check.checkName,
+            resourceType: check.resourceType,
+            resourceId: check.resourceId,
+            filePath: check.filePath,
+            startLine: check.startLine,
+            endLine: check.endLine,
+            severity,
+            severitySource: source,
+            scanStatus: 'FAILED',
+            remediationGuidance: check.guideline,
+            evidenceSnippet: check.evidenceSnippet,
+            cisControlId: cis.controlId,
+            cisControlTitle: cis.controlTitle,
+            cisSourceUrl: cis.sourceUrl,
+            cisVerificationStatus: cis.verificationStatus,
+            cisVersion,
+            workflowStatus: 'Open',
+            remediationNotes: '',
+            updatedAt: now,
+            createdAt: now,
+          };
+        });
+
+        const passedChecks: PassedCheckRecord[] = scannerResult.passedChecks.map((p, idx) => ({
+          id: `${scanId}-p-${idx + 1}`,
+          scanId,
+          checkId: p.checkId,
+          checkName: p.checkName,
+          resourceType: p.resourceType,
+          resourceId: p.resourceId,
+          filePath: p.filePath,
+          startLine: p.startLine,
+          endLine: p.endLine,
+        }));
+
+        const issues: ScanIssueRecord[] = [
+          ...scannerResult.parsingErrors,
+          ...scannerResult.unsupportedResources,
+        ].map((issue, idx) => ({
+          id: `${scanId}-i-${idx + 1}`,
+          scanId,
+          filePath: issue.filePath,
+          issueType: issue.issueType,
+          resourceType: issue.resourceType ?? null,
+          message: issue.message,
+        }));
+
+        const scan: ScanRecord = {
+          id: scanId,
+          projectName,
+          provider: 'aws',
+          format: 'terraform',
+          cisBenchmarkVersion: cisVersion,
+          scannerVersion: scannerResult.scannerVersion,
+          scanStatus: scannerResult.scanStatus,
+          fileCount: scannerResult.summary.filesScanned,
+          passedCount: scannerResult.summary.passedCount,
+          failedCount: scannerResult.summary.failedCount,
+          parsingErrorCount: scannerResult.summary.parsingErrorCount,
+          unsupportedCount: scannerResult.summary.unsupportedResourceCount,
+          cisMappedCount,
+          severitySummary,
+          isDemo: false,
           createdAt: now,
         };
-      });
 
-      const passedChecks: PassedCheckRecord[] = scannerResult.passedChecks.map((p, idx) => ({
-        id: `${scanId}-p-${idx + 1}`,
-        scanId,
-        checkId: p.checkId,
-        checkName: p.checkName,
-        resourceType: p.resourceType,
-        resourceId: p.resourceId,
-        filePath: p.filePath,
-        startLine: p.startLine,
-        endLine: p.endLine,
-      }));
+        repo.saveScanResult({ ownerId, scan, findings, passedChecks, issues });
 
-      const issues: ScanIssueRecord[] = [
-        ...scannerResult.parsingErrors,
-        ...scannerResult.unsupportedResources,
-      ].map((issue, idx) => ({
-        id: `${scanId}-i-${idx + 1}`,
-        scanId,
-        filePath: issue.filePath,
-        issueType: issue.issueType,
-        resourceType: issue.resourceType ?? null,
-        message: issue.message,
-      }));
-
-      const scan: ScanRecord = {
-        id: scanId,
-        projectName,
-        provider: 'aws',
-        format: 'terraform',
-        cisBenchmarkVersion: cisVersion,
-        scannerVersion: scannerResult.scannerVersion,
-        scanStatus: scannerResult.scanStatus,
-        fileCount: scannerResult.summary.filesScanned,
-        passedCount: scannerResult.summary.passedCount,
-        failedCount: scannerResult.summary.failedCount,
-        parsingErrorCount: scannerResult.summary.parsingErrorCount,
-        unsupportedCount: scannerResult.summary.unsupportedResourceCount,
-        cisMappedCount,
-        severitySummary,
-        isDemo: false,
-        createdAt: now,
-      };
-
-      repo.saveScanResult({ scan, findings, passedChecks, issues });
-
-      res.status(201).json({
-        scan,
-        findings,
-        passedChecks,
-        issues,
-      });
-    } catch (err) {
-      if (err instanceof UploadValidationError) {
-        res.status(err.statusCode).json({ error: err.message });
-        return;
-      }
-      if (err instanceof ScannerUnavailableError) {
-        res.status(err.statusCode).json({
-          error: err.message,
-          scannerUnavailable: true,
+        res.status(201).json({
+          scan,
+          findings,
+          passedChecks,
+          issues,
         });
-        return;
+      } catch (err) {
+        if (err instanceof UploadValidationError) {
+          res.status(err.statusCode).json({ error: err.message });
+          return;
+        }
+        if (err instanceof ScannerUnavailableError) {
+          res.status(err.statusCode).json({
+            error: err.message,
+            scannerUnavailable: true,
+          });
+          return;
+        }
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unexpected server error during scan.',
+        });
       }
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unexpected server error during scan.',
-      });
     }
-  });
+  );
 
-  app.get('/api/scans', (req: Request, res: Response) => {
+  app.get('/api/scans', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 50)));
     const offset = Math.max(0, Number(req.query.offset ?? 0));
-    res.json({ scans: repo.listScans(limit, offset) });
+    res.json({ scans: repo.listScans(req.authSession!.ownerId, limit, offset) });
   });
 
-  app.get('/api/scans/compare', (req: Request, res: Response) => {
+  app.get('/api/scans/compare', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const baseId = String(req.query.baseId ?? '').trim();
     const targetId = String(req.query.targetId ?? '').trim();
     if (!baseId || !targetId) {
       res.status(400).json({ error: 'Both baseId and targetId query parameters are required.' });
       return;
     }
-    const comparison = repo.compareScans(baseId, targetId);
+    const comparison = repo.compareScans(req.authSession!.ownerId, baseId, targetId);
     if (!comparison) {
       res.status(404).json({ error: 'One or both scans could not be found.' });
       return;
@@ -296,8 +403,8 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json(comparison);
   });
 
-  app.get('/api/scans/:id', (req: Request, res: Response) => {
-    const detail = repo.getScanDetail(String(req.params.id));
+  app.get('/api/scans/:id', requireSession, (req: AuthenticatedRequest, res: Response) => {
+    const detail = repo.getScanDetail(req.authSession!.ownerId, String(req.params.id));
     if (!detail) {
       res.status(404).json({ error: 'Scan not found.' });
       return;
@@ -305,8 +412,8 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json(detail);
   });
 
-  app.delete('/api/scans/:id', (req: Request, res: Response) => {
-    const deleted = repo.deleteScan(String(req.params.id));
+  app.delete('/api/scans/:id', requireSession, (req: AuthenticatedRequest, res: Response) => {
+    const deleted = repo.deleteScan(req.authSession!.ownerId, String(req.params.id));
     if (!deleted) {
       res.status(404).json({ error: 'Scan not found.' });
       return;
@@ -314,9 +421,16 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json({ deleted: true });
   });
 
-  app.get('/api/findings', (req: Request, res: Response) => {
-    const findings = repo.listFindings({
-      scanId: typeof req.query.scanId === 'string' ? req.query.scanId : undefined,
+  app.get('/api/findings', requireSession, (req: AuthenticatedRequest, res: Response) => {
+    const ownerId = req.authSession!.ownerId;
+    const scanId = typeof req.query.scanId === 'string' ? req.query.scanId.trim() : undefined;
+    if (scanId && !repo.getScanDetail(ownerId, scanId)) {
+      res.status(404).json({ error: 'Scan not found.' });
+      return;
+    }
+
+    const findings = repo.listFindings(ownerId, {
+      scanId,
       severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       search: typeof req.query.search === 'string' ? req.query.search : undefined,
@@ -324,8 +438,8 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json({ findings });
   });
 
-  app.get('/api/findings/:id', (req: Request, res: Response) => {
-    const finding = repo.getFindingById(String(req.params.id));
+  app.get('/api/findings/:id', requireSession, (req: AuthenticatedRequest, res: Response) => {
+    const finding = repo.getFindingById(req.authSession!.ownerId, String(req.params.id));
     if (!finding) {
       res.status(404).json({ error: 'Finding not found.' });
       return;
@@ -333,7 +447,7 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json({ finding });
   });
 
-  app.patch('/api/findings/:id', (req: Request, res: Response) => {
+  app.patch('/api/findings/:id', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const parsed = UpdateFindingSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid finding update payload.' });
@@ -341,6 +455,7 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     }
 
     const updated = repo.updateFindingWorkflow(
+      req.authSession!.ownerId,
       String(req.params.id),
       parsed.data.workflowStatus as WorkflowStatus,
       parsed.data.remediationNotes
@@ -352,7 +467,7 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json({ finding: updated });
   });
 
-  app.post('/api/ai/preview-redaction', (req: Request, res: Response) => {
+  app.post('/api/ai/preview-redaction', requireSession, (req: AuthenticatedRequest, res: Response) => {
     const parsed = RedactionPreviewSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid snippet payload for redaction preview.' });
@@ -361,14 +476,14 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     res.json(redactSecrets(parsed.data.snippet));
   });
 
-  app.post('/api/ai/analyze', async (req: Request, res: Response) => {
+  app.post('/api/ai/analyze', requireSession, async (req: AuthenticatedRequest, res: Response) => {
     const parsed = AiAnalyzeSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid AI analysis request.' });
       return;
     }
 
-    const finding = repo.getFindingById(parsed.data.findingId);
+    const finding = repo.getFindingById(req.authSession!.ownerId, parsed.data.findingId);
     if (!finding) {
       res.status(404).json({ error: 'Finding not found.' });
       return;
@@ -412,8 +527,8 @@ export function createApp(options?: { dbPath?: string; repo?: ScanRepository }) 
     });
   });
 
-  app.get('/api/reports/:scanId/export', (req: Request, res: Response) => {
-    const detail = repo.getScanDetail(String(req.params.scanId));
+  app.get('/api/reports/:scanId/export', requireSession, (req: AuthenticatedRequest, res: Response) => {
+    const detail = repo.getScanDetail(req.authSession!.ownerId, String(req.params.scanId));
     if (!detail) {
       res.status(404).json({ error: 'Scan not found for report export.' });
       return;
