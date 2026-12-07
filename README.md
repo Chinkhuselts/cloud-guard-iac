@@ -67,7 +67,38 @@ npm install
 npm run dev
 ```
 
-Verify full-stack health:
+### Option C: Google Cloud Run Scanner Service (for AI Studio / Cloud Run Apps)
+
+1. From Google Cloud Shell (or a workstation with `gcloud` authenticated), deploy `scanner-service/` independently to Cloud Run using the included script:
+
+```bash
+PROJECT_ID=your-gcp-project-id CLOUD_RUN_REGION=europe-west1 npm run deploy:scanner
+```
+
+What `scripts/deploy-scanner.sh` does:
+- Verifies `gcloud` CLI installation, active authentication, and `scanner-service/Dockerfile`.
+- Enables `run.googleapis.com`, `cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`, and `secretmanager.googleapis.com` if needed.
+- Creates (or reuses without overwriting) the Secret Manager secret `cloudguard-scanner-api-token` with a 256-bit random token.
+- Grants `roles/secretmanager.secretAccessor` to the Cloud Run service account.
+- Deploys `scanner-service/` on port `8000` with `SCANNER_API_TOKEN` mounted from Secret Manager and `NODE_ENV=production`.
+- Leaves `GET /health` accessible for Cloud Run health monitoring while strictly enforcing `Authorization: Bearer <SCANNER_API_TOKEN>` on `POST /scan`.
+- Prints the deployed Cloud Run scanner URL.
+
+2. Configure your CloudGuard Node.js backend Secrets (e.g., in **Google AI Studio > Settings > Secrets**):
+
+```env
+SCANNER_API_URL="https://YOUR-DEPLOYED-CLOUD-RUN-SCANNER-URL"
+SCANNER_TIMEOUT_MS="45000"
+SCANNER_API_TOKEN="VALUE_FROM_SECRET_MANAGER"
+```
+
+Retrieve the Secret Manager token safely in Cloud Shell when pasting into AI Studio Secrets:
+
+```bash
+gcloud secrets versions access latest --secret=cloudguard-scanner-api-token --project=your-gcp-project-id
+```
+
+3. Verify full-stack health:
 
 ```bash
 curl http://127.0.0.1:3000/api/health

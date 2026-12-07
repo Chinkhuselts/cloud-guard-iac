@@ -295,7 +295,7 @@ test('Gemini AI response validation and consent enforcement', async () => {
   assert.ok(ScannerResponseSchema);
 });
 
-test('Unmatched /api routes return 404 JSON and /api/health rejects non-Checkov services', async () => {
+test('Unmatched /api routes return 404 JSON and /api/health distinguishes all 4 scanner states + Bearer auth', async () => {
   const db = createDatabase(':memory:');
   const repo = new ScanRepository(db);
   const app = createApp({ repo });
@@ -303,7 +303,30 @@ test('Unmatched /api routes return 404 JSON and /api/health rejects non-Checkov 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
 
-  // Fake non-scanner service returning {"status":"healthy"}
+  const expectedToken = ['cg-test-', 'bearer-', 'secret-01'].join('');
+
+  // Mock scanner enforcing Bearer auth on /health and /scan
+  const mockScanner = http.createServer((req, res) => {
+    const auth = req.headers.authorization;
+    if (auth !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: 'Invalid scanner authorization token.' }));
+      return;
+    }
+
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', engine: 'checkov', version: '3.2.345' }));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockScanner.listen(0, '127.0.0.1', resolve));
+  const mockPort = (mockScanner.address() as { port: number }).port;
+
+  // Non-Checkov service returning {"status":"healthy"}
   const nonScanner = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'healthy' }));
@@ -312,7 +335,7 @@ test('Unmatched /api routes return 404 JSON and /api/health rejects non-Checkov 
   const nonScannerPort = (nonScanner.address() as { port: number }).port;
 
   const prevUrl = process.env.SCANNER_API_URL;
-  process.env.SCANNER_API_URL = `http://127.0.0.1:${nonScannerPort}`;
+  const prevToken = process.env.SCANNER_API_TOKEN;
 
   try {
     const nf = await fetch(`http://127.0.0.1:${port}/api/does-not-exist`);
@@ -320,15 +343,170 @@ test('Unmatched /api routes return 404 JSON and /api/health rejects non-Checkov 
     const nfJson = (await nf.json()) as { error: string };
     assert.equal(nfJson.error, 'API endpoint not found.');
 
-    const health = await fetch(`http://127.0.0.1:${port}/api/health`);
-    assert.equal(health.status, 200);
-    const hJson = (await health.json()) as { scanner: { status: string; error: string } };
-    assert.equal(hJson.scanner.status, 'offline');
-    assert.match(hJson.scanner.error, /not the CloudGuard Checkov FastAPI service/i);
+    // 1. not_configured
+    delete process.env.SCANNER_API_URL;
+    delete process.env.SCANNER_API_TOKEN;
+    const hNotConfigured = (await (
+      await fetch(`http://127.0.0.1:${port}/api/health`)
+    ).json()) as { scanner: { status: string; healthState: string; authConfigured: boolean } };
+    assert.equal(hNotConfigured.scanner.status, 'offline');
+    assert.equal(hNotConfigured.scanner.healthState, 'not_configured');
+    assert.equal(hNotConfigured.scanner.authConfigured, false);
+
+    // 2. unreachable (non-Checkov endpoint)
+    process.env.SCANNER_API_URL = `http://127.0.0.1:${nonScannerPort}`;
+    const hUnreachable = (await (
+      await fetch(`http://127.0.0.1:${port}/api/health`)
+    ).json()) as { scanner: { status: string; healthState: string; error: string } };
+    assert.equal(hUnreachable.scanner.status, 'offline');
+    assert.equal(hUnreachable.scanner.healthState, 'unreachable');
+    assert.match(hUnreachable.scanner.error, /not the CloudGuard Checkov FastAPI service/i);
+
+    // 3. auth_failed (wrong Bearer token)
+    process.env.SCANNER_API_URL = `http://127.0.0.1:${mockPort}`;
+    process.env.SCANNER_API_TOKEN = 'wrong-token';
+    const hAuthFailed = (await (
+      await fetch(`http://127.0.0.1:${port}/api/health`)
+    ).json()) as { scanner: { status: string; healthState: string; authConfigured: boolean; error: string } };
+    assert.equal(hAuthFailed.scanner.status, 'offline');
+    assert.equal(hAuthFailed.scanner.healthState, 'auth_failed');
+    assert.equal(hAuthFailed.scanner.authConfigured, true);
+    assert.match(hAuthFailed.scanner.error, /authentication failed/i);
+    assert.equal(JSON.stringify(hAuthFailed).includes('wrong-token'), false);
+
+    // 4. healthy (valid Bearer token, never exposed in response)
+    process.env.SCANNER_API_TOKEN = expectedToken;
+    const hHealthy = (await (
+      await fetch(`http://127.0.0.1:${port}/api/health`)
+    ).json()) as {
+      scanner: { status: string; healthState: string; authConfigured: boolean; version: string | null };
+    };
+    assert.equal(hHealthy.scanner.status, 'online');
+    assert.equal(hHealthy.scanner.healthState, 'healthy');
+    assert.equal(hHealthy.scanner.authConfigured, true);
+    assert.equal(hHealthy.scanner.version, '3.2.345');
+    assert.equal(JSON.stringify(hHealthy).includes(expectedToken), false);
+
+    // 5. Production mode must require SCANNER_API_TOKEN and fail safely if missing
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    delete process.env.SCANNER_API_TOKEN;
+    try {
+      const hProdMissing = (await (
+        await fetch(`http://127.0.0.1:${port}/api/health`)
+      ).json()) as { scanner: { status: string; healthState: string; authConfigured: boolean; error: string } };
+      assert.equal(hProdMissing.scanner.status, 'offline');
+      assert.equal(hProdMissing.scanner.healthState, 'auth_failed');
+      assert.equal(hProdMissing.scanner.authConfigured, false);
+      assert.match(hProdMissing.scanner.error, /required in production/i);
+
+      const prodForm = new FormData();
+      prodForm.append('projectName', 'Prod Missing Token');
+      prodForm.append('cisVersion', 'v1.5.0');
+      prodForm.append('hclCode', 'resource "aws_s3_bucket" "b" { bucket = "test" }');
+      const prodScan = await fetch(`http://127.0.0.1:${port}/api/scans`, { method: 'POST', body: prodForm });
+      assert.equal(prodScan.status, 503);
+    } finally {
+      if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+      else delete process.env.NODE_ENV;
+    }
+
+    // 6. Docker-Compose-only hostname "http://scanner:8000" in Cloud Run / AI Studio (K_SERVICE set)
+    const prevKService = process.env.K_SERVICE;
+    process.env.K_SERVICE = 'ais-dev-test';
+    process.env.SCANNER_API_URL = 'http://scanner:8000';
+    try {
+      const hDockerHost = (await (
+        await fetch(`http://127.0.0.1:${port}/api/health`)
+      ).json()) as { scanner: { status: string; healthState: string; error: string } };
+      assert.equal(hDockerHost.scanner.status, 'offline');
+      assert.equal(hDockerHost.scanner.healthState, 'unreachable');
+      assert.match(hDockerHost.scanner.error, /Docker Compose hostname/i);
+    } finally {
+      if (prevKService !== undefined) process.env.K_SERVICE = prevKService;
+      else delete process.env.K_SERVICE;
+    }
+
+    // 7. POST /scan enforces Bearer auth even when GET /health is public for monitoring
+    const scanAuthMock = http.createServer((req, res) => {
+      if (req.url === '/health' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', engine: 'checkov', version: '3.2.345' }));
+        return;
+      }
+      if (req.url === '/scan' && req.method === 'POST') {
+        if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ detail: 'Invalid scanner authorization token.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            scanner: 'checkov',
+            scannerVersion: '3.2.345',
+            provider: 'aws',
+            format: 'terraform',
+            scanStatus: 'completed',
+            summary: {
+              filesScanned: 1,
+              passedCount: 1,
+              failedCount: 0,
+              parsingErrorCount: 0,
+              unsupportedResourceCount: 0,
+            },
+            failedChecks: [],
+            passedChecks: [
+              {
+                checkId: 'CKV_AWS_19',
+                checkName: 'Ensure S3 encrypted',
+                resourceType: 'aws_s3_bucket',
+                resourceId: 'aws_s3_bucket.b',
+                filePath: 'main.tf',
+                startLine: 1,
+                endLine: 1,
+                scanStatus: 'PASSED',
+              },
+            ],
+            parsingErrors: [],
+            unsupportedResources: [],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => scanAuthMock.listen(0, '127.0.0.1', resolve));
+    const scanAuthPort = (scanAuthMock.address() as { port: number }).port;
+    try {
+      process.env.SCANNER_API_URL = `http://127.0.0.1:${scanAuthPort}`;
+
+      process.env.SCANNER_API_TOKEN = 'wrong-scan-token';
+      const badScanForm = new FormData();
+      badScanForm.append('projectName', 'Auth Reject Scan');
+      badScanForm.append('cisVersion', 'v1.5.0');
+      badScanForm.append('hclCode', 'resource "aws_s3_bucket" "b" {}');
+      const badScanRes = await fetch(`http://127.0.0.1:${port}/api/scans`, { method: 'POST', body: badScanForm });
+      assert.equal(badScanRes.status, 503);
+
+      process.env.SCANNER_API_TOKEN = expectedToken;
+      const okScanForm = new FormData();
+      okScanForm.append('projectName', 'Auth Accept Scan');
+      okScanForm.append('cisVersion', 'v1.5.0');
+      okScanForm.append('hclCode', 'resource "aws_s3_bucket" "b" {}');
+      const okScanRes = await fetch(`http://127.0.0.1:${port}/api/scans`, { method: 'POST', body: okScanForm });
+      assert.equal(okScanRes.status, 201);
+    } finally {
+      await new Promise<void>((resolve) => scanAuthMock.close(() => resolve()));
+    }
   } finally {
     if (prevUrl !== undefined) process.env.SCANNER_API_URL = prevUrl;
     else delete process.env.SCANNER_API_URL;
+    if (prevToken !== undefined) process.env.SCANNER_API_TOKEN = prevToken;
+    else delete process.env.SCANNER_API_TOKEN;
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => mockScanner.close(() => resolve()));
     await new Promise<void>((resolve) => nonScanner.close(() => resolve()));
   }
 });

@@ -123,3 +123,54 @@ def test_real_checkov_scan_insecure_vs_secure() -> None:
     assert "CKV_AWS_24" not in secure_failed_ids
     assert "CKV_AWS_17" not in secure_failed_ids
     assert "CKV_AWS_62" not in secure_failed_ids
+
+
+def test_optional_bearer_token_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    test_token = "cloudguard-unit-test-token-value"
+    monkeypatch.setenv("SCANNER_API_TOKEN", test_token)
+
+    scan_payload = {
+        "project_name": "auth-test",
+        "provider": "aws",
+        "format": "terraform",
+        "files": [{"path": "main.tf", "content": 'resource "aws_s3_bucket" "b" {}'}],
+    }
+
+    # Health endpoint remains usable for Cloud Run / uptime monitoring without exposing credentials
+    public_health = client.get("/health")
+    assert public_health.status_code == 200
+    assert public_health.json()["engine"] == "checkov"
+
+    # Missing header on POST /scan -> 401
+    unauth_scan = client.post("/scan", json=scan_payload)
+    assert unauth_scan.status_code == 401
+
+    # Wrong token on POST /scan -> 401
+    wrong_scan = client.post(
+        "/scan",
+        headers={"Authorization": "Bearer wrong-token"},
+        json=scan_payload,
+    )
+    assert wrong_scan.status_code == 401
+
+    # Correct token on POST /scan -> 200
+    valid_scan = client.post(
+        "/scan",
+        headers={"Authorization": f"Bearer {test_token}"},
+        json=scan_payload,
+    )
+    assert valid_scan.status_code == 200
+    assert valid_scan.json()["scanner"] == "checkov"
+
+    # Production without SCANNER_API_TOKEN must fail safely on POST /scan with 503
+    monkeypatch.delenv("SCANNER_API_TOKEN", raising=False)
+    monkeypatch.setenv("NODE_ENV", "production")
+    monkeypatch.setenv("K_SERVICE", "cloudguard-scanner")
+    prod_missing_token = client.post("/scan", json=scan_payload)
+    assert prod_missing_token.status_code == 503
+
+    # Development without SCANNER_API_TOKEN allows optional auth
+    monkeypatch.setenv("NODE_ENV", "development")
+    monkeypatch.setenv("K_SERVICE", "ais-dev-preview")
+    dev_optional_token = client.post("/scan", json=scan_payload)
+    assert dev_optional_token.status_code == 200

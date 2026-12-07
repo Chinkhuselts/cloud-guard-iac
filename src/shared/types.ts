@@ -179,11 +179,19 @@ export interface RedactionPreview {
   redactedTypes: string[];
 }
 
+export type ScannerHealthState =
+  | 'not_configured'
+  | 'unreachable'
+  | 'auth_failed'
+  | 'healthy';
+
 export interface HealthResponse {
   backend: 'ok';
   scanner: {
     status: 'online' | 'offline';
+    healthState: ScannerHealthState;
     urlConfigured: boolean;
+    authConfigured: boolean;
     scannerUrlLabel: string;
     version: string | null;
     error: string | null;

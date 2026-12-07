@@ -44,10 +44,14 @@ export function DashboardView({
             <ServerCrash className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="text-xs text-amber-950 space-y-1">
               <div className="font-semibold text-sm">
-                Python Checkov scanner service is offline
+                {health.scanner.healthState === 'auth_failed'
+                  ? 'Python Checkov scanner authentication failed'
+                  : health.scanner.healthState === 'not_configured'
+                  ? 'Python Checkov scanner URL is not configured'
+                  : 'Python Checkov scanner service is unreachable'}
               </div>
               <p className="text-amber-900">
-                {health.scanner.error ?? 'Unable to reach SCANNER_API_URL.'} Live scans require the standalone FastAPI Checkov container or process to be running. CloudGuard never fabricates scan results while offline.
+                {health.scanner.error ?? 'Unable to reach SCANNER_API_URL.'} Live scans require the standalone FastAPI Checkov service to be reachable and authorized. CloudGuard never fabricates scan results while offline.
               </p>
             </div>
           </div>

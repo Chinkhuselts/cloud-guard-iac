@@ -8,8 +8,9 @@ services:
     environment:
       - PORT=8000
       - SCAN_TIMEOUT_SECONDS=45
+      - SCANNER_API_TOKEN=${SCANNER_API_TOKEN:-}
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      test: ["CMD", "python3", "-c", "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:8000/health', headers=({'Authorization': 'Bearer ' + os.environ['SCANNER_API_TOKEN']} if os.environ.get('SCANNER_API_TOKEN') else {})); urllib.request.urlopen(req)"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -26,6 +27,7 @@ services:
       - PORT=3000
       - SCANNER_API_URL=http://scanner:8000
       - SCANNER_TIMEOUT_MS=45000
+      - SCANNER_API_TOKEN=${SCANNER_API_TOKEN:-}
       - SQLITE_DB_PATH=/app/data/cloudguard.db
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     volumes:

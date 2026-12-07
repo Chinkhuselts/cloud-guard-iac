@@ -1,4 +1,5 @@
 from functools import lru_cache
+import hmac
 import importlib.metadata
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 
 from .models import (
     FailedCheckOut,
@@ -30,6 +31,43 @@ app = FastAPI(
 
 ALLOWED_EXTENSIONS = (".tf", ".tf.json")
 SCAN_TIMEOUT_SECONDS = int(os.getenv("SCAN_TIMEOUT_SECONDS", "45"))
+
+
+def is_production_mode() -> bool:
+    for env_var in ("NODE_ENV", "ENVIRONMENT", "APP_ENV"):
+        val = os.getenv(env_var, "").strip().lower()
+        if val == "production":
+            return True
+        if val in ("development", "test"):
+            return False
+    k_service = os.getenv("K_SERVICE", "").strip()
+    return bool(k_service) and not k_service.startswith("ais-dev-")
+
+
+def verify_scanner_token(authorization: Optional[str] = Header(default=None)) -> None:
+    expected_token = os.getenv("SCANNER_API_TOKEN", "").strip()
+    if not expected_token:
+        if is_production_mode():
+            raise HTTPException(
+                status_code=503,
+                detail="Scanner authentication is required in production, but SCANNER_API_TOKEN is not configured.",
+            )
+        return
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid scanner authorization token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    provided_token = authorization[len("Bearer "):].strip()
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid scanner authorization token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 # Fallback policy severities used only when Checkov metadata omits severity
 POLICY_SEVERITY_MAP: dict[str, str] = {
@@ -291,7 +329,7 @@ def health() -> HealthResponse:
     return HealthResponse(status="ok", engine="checkov", version=version)
 
 
-@app.post("/scan", response_model=ScanResponse)
+@app.post("/scan", response_model=ScanResponse, dependencies=[Depends(verify_scanner_token)])
 def run_scan(request: ScanRequest) -> ScanResponse:
     checkov_bin = resolve_checkov_binary()
     scanner_version = get_checkov_version()

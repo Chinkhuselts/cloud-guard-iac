@@ -128,9 +128,15 @@ export function NewScanView({
           <div className="flex items-start gap-3">
             <ServerCrash className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="text-xs text-amber-950 space-y-1">
-              <div className="font-semibold text-sm">Checkov scanner service unreachable</div>
+              <div className="font-semibold text-sm">
+                {health.scanner.healthState === 'auth_failed'
+                  ? 'Checkov scanner authentication failed'
+                  : health.scanner.healthState === 'not_configured'
+                  ? 'Checkov scanner URL not configured'
+                  : 'Checkov scanner service unreachable'}
+              </div>
               <p className="text-amber-900">
-                Submitting a scan requires the Python FastAPI service at <code className="font-mono">{health.scanner.scannerUrlLabel}</code>. Start it with Docker or uvicorn, or load a clearly labeled Demonstration Data scan to inspect the UI workflow.
+                {health.scanner.error ?? `Unable to reach ${health.scanner.scannerUrlLabel}.`} Configure <code className="font-mono">SCANNER_API_URL</code> (and <code className="font-mono">SCANNER_API_TOKEN</code> if enabled) on the backend, or load a clearly labeled Demonstration Data scan to inspect the UI workflow.
               </p>
             </div>
           </div>

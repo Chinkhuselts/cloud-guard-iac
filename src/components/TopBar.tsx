@@ -14,9 +14,13 @@ export function TopBar({
 }) {
   const scannerText = !health
     ? 'Checking scanner'
-    : health.scanner.status === 'online'
+    : health.scanner.healthState === 'healthy'
     ? `Checkov ${health.scanner.version ?? 'online'}`
-    : 'Scanner offline';
+    : health.scanner.healthState === 'auth_failed'
+    ? 'Scanner auth failed'
+    : health.scanner.healthState === 'not_configured'
+    ? 'Scanner not configured'
+    : 'Scanner unreachable';
 
   const aiText = !health
     ? ''

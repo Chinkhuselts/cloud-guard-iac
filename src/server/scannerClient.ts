@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { ScannerResponse, SeverityLevel } from '../shared/types.ts';
+import { getScannerBootstrapState } from './scannerBootstrap.ts';
 import type { ValidatedTerraformFile } from './uploadGuard.ts';
 
 export const ScannerResponseSchema = z.object({
@@ -119,57 +120,195 @@ export function getScannerBaseUrl(): string | null {
   return raw.replace(/\/+$/, '');
 }
 
+export function getScannerTimeoutMs(): number {
+  const raw = Number(process.env.SCANNER_TIMEOUT_MS ?? 45000);
+  if (!Number.isFinite(raw) || raw < 1000) return 45000;
+  return Math.min(raw, 180_000);
+}
+
+export function isProductionRuntime(): boolean {
+  const nodeEnv = process.env.NODE_ENV?.trim().toLowerCase();
+  if (nodeEnv === 'production') return true;
+  if (nodeEnv === 'development' || nodeEnv === 'test') return false;
+  const kService = process.env.K_SERVICE?.trim() ?? '';
+  return Boolean(kService) && !kService.startsWith('ais-dev-');
+}
+
+export function isScannerAuthConfigured(): boolean {
+  return Boolean(process.env.SCANNER_API_TOKEN?.trim());
+}
+
+function buildScannerHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const token = process.env.SCANNER_API_TOKEN?.trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 export async function checkScannerHealth(): Promise<{
   status: 'online' | 'offline';
+  healthState: 'not_configured' | 'unreachable' | 'auth_failed' | 'healthy';
   urlConfigured: boolean;
+  authConfigured: boolean;
   scannerUrlLabel: string;
   version: string | null;
   error: string | null;
 }> {
   const baseUrl = getScannerBaseUrl();
+  const bootstrap = getScannerBootstrapState();
+  const authConfigured = isScannerAuthConfigured();
+
   if (!baseUrl) {
+    if (bootstrap.phase === 'starting') {
+      return {
+        status: 'offline',
+        healthState: 'unreachable',
+        urlConfigured: false,
+        authConfigured,
+        scannerUrlLabel: 'http://127.0.0.1:8001 (initializing)',
+        version: null,
+        error: bootstrap.message ?? 'Starting local Python FastAPI Checkov scanner service...',
+      };
+    }
     return {
       status: 'offline',
+      healthState: 'not_configured',
       urlConfigured: false,
+      authConfigured,
       scannerUrlLabel: 'Not configured (set SCANNER_API_URL)',
       version: null,
-      error: 'SCANNER_API_URL is not configured on the Node.js backend.',
+      error:
+        bootstrap.phase === 'failed' && bootstrap.message
+          ? bootstrap.message
+          : 'SCANNER_API_URL is not configured on the Node.js backend.',
     };
   }
 
   let parsedLabel = baseUrl;
   try {
     const u = new URL(baseUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return {
+        status: 'offline',
+        healthState: 'not_configured',
+        urlConfigured: false,
+        authConfigured,
+        scannerUrlLabel: 'Invalid SCANNER_API_URL',
+        version: null,
+        error: 'SCANNER_API_URL must use http:// or https://.',
+      };
+    }
     parsedLabel = `${u.protocol}//${u.host}`;
+    if (u.hostname.toLowerCase() === 'scanner' && Boolean(process.env.K_SERVICE?.trim())) {
+      return {
+        status: 'offline',
+        healthState: 'unreachable',
+        urlConfigured: true,
+        authConfigured,
+        scannerUrlLabel: parsedLabel,
+        version: null,
+        error:
+          'SCANNER_API_URL is currently set to the Docker Compose hostname "http://scanner:8000" in Google AI Studio Secrets / runtime environment variables. Deploy scanner-service to Cloud Run and update SCANNER_API_URL in Settings > Secrets to your Cloud Run service URL.',
+      };
+    }
   } catch {
     return {
       status: 'offline',
+      healthState: 'not_configured',
       urlConfigured: false,
+      authConfigured,
       scannerUrlLabel: 'Invalid SCANNER_API_URL',
       version: null,
       error: 'SCANNER_API_URL is not a valid HTTP/HTTPS URL.',
     };
   }
 
+  if (isProductionRuntime() && !authConfigured) {
+    return {
+      status: 'offline',
+      healthState: 'auth_failed',
+      urlConfigured: true,
+      authConfigured: false,
+      scannerUrlLabel: parsedLabel,
+      version: null,
+      error:
+        'SCANNER_API_TOKEN is required in production. Mount Secret Manager secret "cloudguard-scanner-api-token" to SCANNER_API_TOKEN.',
+    };
+  }
+
   try {
+    const healthTimeoutMs = Math.min(getScannerTimeoutMs(), 6000);
     const res = await fetch(`${baseUrl}/health`, {
       method: 'GET',
-      signal: AbortSignal.timeout(3500),
+      headers: buildScannerHeaders(),
+      signal: AbortSignal.timeout(healthTimeoutMs),
     });
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        status: 'offline',
+        healthState: 'auth_failed',
+        urlConfigured: true,
+        authConfigured,
+        scannerUrlLabel: parsedLabel,
+        version: null,
+        error: `Scanner authentication failed (HTTP ${res.status}). Verify SCANNER_API_TOKEN matches the Python FastAPI Checkov service.`,
+      };
+    }
+
     if (!res.ok) {
       return {
         status: 'offline',
+        healthState: 'unreachable',
         urlConfigured: true,
+        authConfigured,
         scannerUrlLabel: parsedLabel,
         version: null,
         error: `Scanner health check returned HTTP ${res.status}.`,
       };
     }
-    const data = (await res.json()) as { status?: string; engine?: string; version?: string };
+
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      return {
+        status: 'offline',
+        healthState: 'unreachable',
+        urlConfigured: true,
+        authConfigured,
+        scannerUrlLabel: parsedLabel,
+        version: null,
+        error:
+          'SCANNER_API_URL returned non-JSON content (check that it points to the Python Checkov FastAPI service rather than the web UI).',
+      };
+    }
+
+    const data = (await res.json()) as {
+      status?: string;
+      engine?: string;
+      version?: string;
+      backend?: string;
+    };
+    if (data.backend === 'ok' && !data.engine) {
+      return {
+        status: 'offline',
+        healthState: 'unreachable',
+        urlConfigured: true,
+        authConfigured,
+        scannerUrlLabel: parsedLabel,
+        version: null,
+        error:
+          'SCANNER_API_URL appears to point to the CloudGuard Node.js app instead of the standalone Python Checkov scanner service.',
+      };
+    }
+
     const isValidScanner = data.status === 'ok' && data.engine === 'checkov';
     return {
       status: isValidScanner ? 'online' : 'offline',
+      healthState: isValidScanner ? 'healthy' : 'unreachable',
       urlConfigured: true,
+      authConfigured,
       scannerUrlLabel: parsedLabel,
       version: isValidScanner ? (data.version ?? null) : null,
       error: isValidScanner
@@ -177,12 +316,18 @@ export async function checkScannerHealth(): Promise<{
         : 'Endpoint responded to /health, but is not the CloudGuard Checkov FastAPI service.',
     };
   } catch (err) {
+    const startupNote = bootstrap.phase === 'starting' ? bootstrap.message : null;
+    const causeMsg =
+      err instanceof Error && err.cause instanceof Error ? err.cause.message : null;
+    const detail = err instanceof Error ? err.message : 'Unable to reach Python Checkov scanner service.';
     return {
       status: 'offline',
+      healthState: 'unreachable',
       urlConfigured: true,
+      authConfigured,
       scannerUrlLabel: parsedLabel,
       version: null,
-      error: err instanceof Error ? err.message : 'Unable to reach Python Checkov scanner service.',
+      error: startupNote ?? (causeMsg ? `${detail} (${causeMsg})` : detail),
     };
   }
 }
@@ -194,27 +339,64 @@ export async function invokeRemoteCheckovScanner(params: {
   const baseUrl = getScannerBaseUrl();
   if (!baseUrl) {
     throw new ScannerUnavailableError(
-      'Scanner service is unavailable: SCANNER_API_URL is not configured. Start the Python FastAPI Checkov service and set SCANNER_API_URL.'
+      'Scanner service is unavailable: SCANNER_API_URL is not configured. Deploy the Python FastAPI Checkov service and set SCANNER_API_URL.'
     );
   }
 
-  const timeoutMs = Number(process.env.SCANNER_TIMEOUT_MS ?? 45000);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(baseUrl);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('Invalid protocol');
+    }
+  } catch {
+    throw new ScannerUnavailableError(
+      'Scanner service is unavailable: SCANNER_API_URL must be a valid http:// or https:// URL.'
+    );
+  }
+
+  if (parsedUrl.hostname.toLowerCase() === 'scanner' && Boolean(process.env.K_SERVICE?.trim())) {
+    throw new ScannerUnavailableError(
+      'SCANNER_API_URL is set to the Docker Compose hostname "http://scanner:8000" in Google AI Studio Secrets / runtime environment variables. Update SCANNER_API_URL to your deployed Cloud Run scanner service URL.'
+    );
+  }
+
+  if (isProductionRuntime() && !isScannerAuthConfigured()) {
+    throw new ScannerUnavailableError(
+      'Scanner authentication is required in production: SCANNER_API_TOKEN is not configured. Mount Secret Manager secret "cloudguard-scanner-api-token".',
+      503
+    );
+  }
+
+  const timeoutMs = getScannerTimeoutMs();
   let response: Response;
   try {
     response = await fetch(`${baseUrl}/scan`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildScannerHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         project_name: params.projectName,
         provider: 'aws',
         format: 'terraform',
         files: params.files,
       }),
-      signal: AbortSignal.timeout(Number.isFinite(timeoutMs) ? timeoutMs : 45000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
+    const causeMsg =
+      err instanceof Error && err.cause instanceof Error ? err.cause.message : null;
+    const detail = err instanceof Error ? err.message : 'network error';
     throw new ScannerUnavailableError(
-      `Checkov scanner service at ${baseUrl} could not be reached (${err instanceof Error ? err.message : 'network error'}).`
+      `Checkov scanner service at ${parsedUrl.protocol}//${parsedUrl.host} could not be reached (${
+        causeMsg ? `${detail}: ${causeMsg}` : detail
+      }).`
+    );
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    throw new ScannerUnavailableError(
+      `Scanner authentication failed (HTTP ${response.status}). Verify SCANNER_API_TOKEN on both the Node.js backend and Python Checkov service.`,
+      503
     );
   }
 

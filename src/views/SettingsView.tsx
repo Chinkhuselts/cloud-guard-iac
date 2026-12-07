@@ -36,40 +36,67 @@ export function SettingsView({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
           <div className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
             <div className="text-slate-500">Scanner Service Status</div>
             <div className="flex items-center gap-1.5 font-semibold">
-              {health?.scanner.status === 'online' ? (
+              {health?.scanner.healthState === 'healthy' ? (
                 <>
                   <CheckCircle2 className="w-4 h-4 text-[#16A34A]" aria-hidden="true" />
-                  <span className="text-[#15803D]">Online (Checkov {health.scanner.version})</span>
+                  <span className="text-[#15803D]">Healthy (Checkov {health.scanner.version})</span>
+                </>
+              ) : health?.scanner.healthState === 'auth_failed' ? (
+                <>
+                  <ServerCrash className="w-4 h-4 text-[#DC2626]" aria-hidden="true" />
+                  <span className="text-[#B91C1C]">Authentication Failed</span>
+                </>
+              ) : health?.scanner.healthState === 'not_configured' ? (
+                <>
+                  <ServerCrash className="w-4 h-4 text-[#B45309]" aria-hidden="true" />
+                  <span className="text-[#B45309]">URL Not Configured</span>
                 </>
               ) : (
                 <>
                   <ServerCrash className="w-4 h-4 text-[#DC2626]" aria-hidden="true" />
-                  <span className="text-[#B91C1C]">Offline / Unreachable</span>
+                  <span className="text-[#B91C1C]">Unreachable</span>
                 </>
               )}
             </div>
+            {health?.scanner.error && (
+              <p className="text-[11px] text-slate-600 pt-1">{health.scanner.error}</p>
+            )}
           </div>
 
           <div className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
             <div className="text-slate-500">Configured Endpoint</div>
-            <div className="font-mono text-slate-900">
+            <div className="font-mono text-slate-900 break-all">
               {health?.scanner.scannerUrlLabel ?? 'Loading...'}
+            </div>
+            {health?.scanner.scannerUrlLabel === 'http://scanner:8000' && (
+              <p className="text-[11px] text-amber-800 pt-1">
+                Docker Compose hostname detected in runtime environment. Replace <code className="font-mono">SCANNER_API_URL</code> in Google AI Studio Secrets with your deployed Cloud Run URL.
+              </p>
+            )}
+          </div>
+
+          <div className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-1">
+            <div className="text-slate-500">Bearer Token Authentication</div>
+            <div className="font-medium text-slate-900">
+              {health?.scanner.authConfigured
+                ? 'Configured (SCANNER_API_TOKEN set server-side)'
+                : 'Not configured (optional in dev; required in production)'}
             </div>
           </div>
         </div>
 
         <div className="space-y-2">
           <div className="text-xs font-medium text-slate-700">
-            Running the Standalone Python FastAPI Checkov Service
+            Automated Secret Manager &amp; Google Cloud Run Deployment
           </div>
           <TerraformCodeBlock
-            title="Docker Compose / Local Setup Commands"
+            title="Automated Secret Provisioning & Cloud Run Setup"
             dark
-            code={`# Option A: Docker Compose (Node.js connects via http://scanner:8000)\ndocker compose up --build\n\n# Option B: Local direct run (Node.js connects via http://127.0.0.1:8000)\ncd scanner-service && .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000\n# In Node.js environment:\nSCANNER_API_URL=http://127.0.0.1:8000`}
+            code={`# Automated (from Google Cloud Shell or local terminal with gcloud):\n# Creates/reuses Secret Manager secret "cloudguard-scanner-api-token",\n# deploys scanner-service to Cloud Run on port 8000, and prints the live URL:\nPROJECT_ID=<your-gcp-project-id> CLOUD_RUN_REGION=europe-west1 npm run deploy:scanner`}
           />
         </div>
       </section>

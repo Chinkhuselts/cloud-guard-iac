@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createApp } from './src/server/app.ts';
+import { bootstrapLocalScannerIfNeeded } from './src/server/scannerBootstrap.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -29,6 +30,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CloudGuard IaC server listening on http://0.0.0.0:${PORT}`);
+    // Start local FastAPI Checkov scanner in background when SCANNER_API_URL is unset/local
+    void bootstrapLocalScannerIfNeeded();
   });
 }
 

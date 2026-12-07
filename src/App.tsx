@@ -64,6 +64,14 @@ export default function App() {
     refreshWorkspaceData();
   }, [refreshHealth, refreshWorkspaceData]);
 
+  useEffect(() => {
+    if (!health?.scanner.scannerUrlLabel?.includes('(initializing)')) return;
+    const timer = window.setInterval(() => {
+      void refreshHealth();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [health?.scanner.scannerUrlLabel, refreshHealth]);
+
   const handleSelectScan = async (scanId: string) => {
     const detail = await api.getScanDetail(scanId);
     setSelectedScanDetail(detail);
