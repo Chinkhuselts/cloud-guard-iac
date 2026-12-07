@@ -4,6 +4,8 @@ CloudGuard IaC is an AWS Terraform security review application. It combines dete
 
 > **Scope:** The current scanner integration is designed for AWS Terraform (`.tf` and `.tf.json`). Resources outside the supported AWS Terraform scope are reported as unsupported rather than being treated as passing checks.
 
+![Dashboard](cloudguard-ss-1.png)
+
 ## Features
 
 - **Terraform scanning:** Upload Terraform files or a ZIP archive. The backend validates uploads and paths, then sends validated files to the separate Python Checkov service.
