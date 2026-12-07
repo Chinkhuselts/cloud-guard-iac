@@ -1,0 +1,6 @@
+{
+  "name": "CloudGuard IaC",
+  "description": "AI-powered cloud security configuration reviewer for AWS Terraform using deterministic Checkov scanning, verified CIS AWS Foundations Benchmark mappings, and consent-gated Gemini AI remediation guidance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

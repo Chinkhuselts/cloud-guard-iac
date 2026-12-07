@@ -1,0 +1,38 @@
+services:
+  scanner:
+    build:
+      context: ./scanner-service
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - SCAN_TIMEOUT_SECONDS=45
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - SCANNER_API_URL=http://scanner:8000
+      - SCANNER_TIMEOUT_MS=45000
+      - SQLITE_DB_PATH=/app/data/cloudguard.db
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - cloudguard_data:/app/data
+    depends_on:
+      scanner:
+        condition: service_healthy
+
+volumes:
+  cloudguard_data:
